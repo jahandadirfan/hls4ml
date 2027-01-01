@@ -10,7 +10,7 @@ import pandas
 import seaborn as sb
 
 from hls4ml.model.graph import ModelGraph
-from hls4ml.model.layers import GRU, LSTM, SeparableConv1D, SeparableConv2D
+from hls4ml.model.layers import GRU, LSTM, SeparableConv1D, SeparableConv2D, SimpleRNN
 from hls4ml.model.types import UnspecifiedPrecisionType
 from hls4ml.utils.transpose_utils import to_native_layout
 
@@ -99,9 +99,10 @@ def boxplot(data, fmt='longform'):
         ax.axvline(
             x=1, color='gray', linestyle='--', linewidth=1, zorder=0, label='x = 1'
         )  # Add vertical line for 1 (2^0) behind the boxes
-        bp = ax.bxp(data, showfliers=False, vert=False, medianprops=medianprops)
+        # matplotlib can't draw zero boxes, which happens if the model has no non-zero weights
+        boxes = ax.bxp(data, showfliers=False, vert=False, medianprops=medianprops)['boxes'] if data else []
         # add colored boxes
-        for line, color in zip(bp['boxes'], colors):
+        for line, color in zip(boxes, colors):
             x = line.get_xdata()
             xl, xh = min(x), max(x)
             y = line.get_ydata()
@@ -192,6 +193,17 @@ def ap_fixed_WIFS(dtype):
     return W, I, F, S
 
 
+def _hls_weight_suffixes(layer):
+    if isinstance(layer, (GRU, LSTM, SimpleRNN)):
+        suffix = ['w', 'rw', 'b', 'rb']
+    elif isinstance(layer, (SeparableConv1D, SeparableConv2D)):
+        suffix = ['dw', 'pw', 'db', 'pb']
+    else:
+        suffix = ['w', 'b']
+    # Layers with more weights than that, like Bidirectional, use the names of their weights
+    return suffix if len(layer.weights) <= len(suffix) else list(layer.weights)
+
+
 def types_hlsmodel(model):
     data = {'layer': [], 'low': [], 'high': []}
     # Plot the default precision
@@ -202,12 +214,7 @@ def types_hlsmodel(model):
     data['high'].append(I - 1 if S else I)
 
     for layer in model.get_layers():
-        if isinstance(layer, GRU) or isinstance(layer, LSTM):
-            suffix = ['w', 'rw', 'b', 'rb']
-        elif isinstance(layer, SeparableConv1D) or isinstance(layer, SeparableConv2D):
-            suffix = ['dw', 'pw', 'db', 'pb']
-        else:
-            suffix = ['w', 'b']
+        suffix = _hls_weight_suffixes(layer)
         for iw, weight in enumerate(layer.get_weights()):
             wname = f'{layer.name}/{suffix[iw]}'
             T = weight.type
@@ -248,12 +255,7 @@ def weights_hlsmodel(model, fmt='longform', plot='boxplot'):
         data = []
 
     for layer in model.get_layers():
-        if isinstance(layer, GRU) or isinstance(layer, LSTM):
-            suffix = ['w', 'rw', 'b', 'rb']
-        elif isinstance(layer, SeparableConv1D) or isinstance(layer, SeparableConv2D):
-            suffix = ['dw', 'pw', 'db', 'pb']
-        else:
-            suffix = ['w', 'b']
+        suffix = _hls_weight_suffixes(layer)
         name = layer.name
         for iw, weight in enumerate(layer.get_weights()):
             label = f'{name}/{suffix[iw]}'
@@ -261,8 +263,8 @@ def weights_hlsmodel(model, fmt='longform', plot='boxplot'):
             w = abs(w[w != 0])
             n = len(w)
             if n == 0:
-                print(f'Weights for {name} are only zeros, ignoring.')
-                break
+                print(f'Weights for {label} are only zeros, ignoring.')
+                continue
             if fmt == 'longform':
                 data['x'].extend(w.tolist())
                 data['layer'].extend([name] * len(w))
@@ -281,10 +283,10 @@ def _keras_batchnorm(layer):
     weights = layer.get_weights()
     epsilon = layer.epsilon
 
-    gamma = weights[0]
-    beta = weights[1]
-    mean = weights[2]
-    var = weights[3]
+    gamma = weights.pop(0) if layer.scale else 1.0
+    beta = weights.pop(0) if layer.center else 0.0
+    mean = weights[0]
+    var = weights[1]
 
     scale = gamma / np.sqrt(var + epsilon)
     bias = beta - gamma * mean / np.sqrt(var + epsilon)
@@ -293,23 +295,27 @@ def _keras_batchnorm(layer):
 
 
 def _keras_layer(layer):
-    return layer.get_weights(), ['w', 'b']
+    weights = layer.get_weights()
+    if len(weights) <= 2:
+        return weights, ['w', 'b']
+
+    # Layers that wrap other layers, like Bidirectional, use the names of their weights
+    paths = [getattr(w, 'path', w.name).split(':')[0] for w in layer.weights]
+    prefix = os.path.commonpath(paths)
+    return weights, [path[len(prefix) :].lstrip('/') for path in paths]
 
 
 def _keras_layernorm(layer):
-    weights = layer.get_weights()
-
-    gamma = weights[0]
-    beta = weights[1]
-
-    scale = gamma
-    bias = beta
-
-    return [scale, bias], ['s', 'b']
+    suffix = (['s'] if layer.scale else []) + (['b'] if layer.center else [])
+    return layer.get_weights(), suffix
 
 
-def _keras_lstm(layer):
+def _keras_rnn(layer):
     return layer.get_weights(), ['w', 'u', 'b']
+
+
+def _keras_separable_conv(layer):
+    return layer.get_weights(), ['dw', 'pw', 'b']
 
 
 keras_process_layer_map = defaultdict(
@@ -318,8 +324,16 @@ keras_process_layer_map = defaultdict(
         'BatchNormalization': _keras_batchnorm,
         'QBatchNormalization': _keras_batchnorm,
         'LayerNormalization': _keras_layernorm,
-        'LSTM': _keras_lstm,
-        'QLSTM': _keras_lstm,
+        'SimpleRNN': _keras_rnn,
+        'QSimpleRNN': _keras_rnn,
+        'LSTM': _keras_rnn,
+        'QLSTM': _keras_rnn,
+        'GRU': _keras_rnn,
+        'QGRU': _keras_rnn,
+        'SeparableConv1D': _keras_separable_conv,
+        'QSeparableConv1D': _keras_separable_conv,
+        'SeparableConv2D': _keras_separable_conv,
+        'QSeparableConv2D': _keras_separable_conv,
     },
 )
 
@@ -394,8 +408,8 @@ def weights_keras(model, fmt='longform', plot='boxplot'):
             w = abs(w[w != 0])
             n = len(w)
             if n == 0:
-                print(f'Weights for {name} are only zeros, ignoring.')
-                break
+                print(f'Weights for {label} are only zeros, ignoring.')
+                continue
             if fmt == 'longform':
                 data['x'].extend(w.tolist())
                 data['layer'].extend([name] * n)

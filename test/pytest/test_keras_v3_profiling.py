@@ -13,7 +13,15 @@ except ImportError:
     __keras_profiling_enabled__ = False
 
 if __keras_profiling_enabled__:
-    from hls4ml.model.profiling import activations_keras, compare, get_ymodel_keras, numerical
+    from hls4ml.model.profiling import (
+        activations_keras,
+        compare,
+        get_ymodel_keras,
+        numerical,
+        types_hlsmodel,
+        weights_hlsmodel,
+        weights_keras,
+    )
 
 
 def count_bars_in_figure(fig):
@@ -83,6 +91,117 @@ def test_keras_v3_numerical_profiling_conv_model():
     assert wp is not None
     # Conv layer has 1 bar, Dense layer has 1 bar = 2 bars total
     assert count_bars_in_figure(wp) == 2
+
+
+def _weight_names_model(layer_name):
+    """Build a Keras model with one layer, called 'x', that has no zeros in its weights."""
+    layers = keras.layers
+    input_shape, layer = {
+        'bn_no_scale': ((8,), lambda: layers.BatchNormalization(scale=False, name='x')),
+        'bn_no_center': ((8,), lambda: layers.BatchNormalization(center=False, name='x')),
+        'bn_no_scale_center': ((8,), lambda: layers.BatchNormalization(scale=False, center=False, name='x')),
+        'ln_no_scale': ((4, 8), lambda: layers.LayerNormalization(scale=False, name='x')),
+        'ln_no_center': ((4, 8), lambda: layers.LayerNormalization(center=False, name='x')),
+        'simple_rnn': ((4, 8), lambda: layers.SimpleRNN(3, name='x')),
+        'gru': ((4, 8), lambda: layers.GRU(3, name='x')),
+        'separable_conv1d': ((8, 4), lambda: layers.SeparableConv1D(3, 3, name='x')),
+        'separable_conv2d': ((8, 8, 4), lambda: layers.SeparableConv2D(3, 3, name='x')),
+        'bidirectional': ((4, 8), lambda: layers.Bidirectional(layers.LSTM(3, name='lstm'), name='x')),
+        'nested': ((8,), lambda: keras.Sequential([layers.Dense(3, name='d1'), layers.Dense(2, name='d2')], name='x')),
+    }[layer_name]
+    model = keras.Sequential([keras.Input(shape=input_shape), layer()])
+    model.set_weights([np.random.uniform(0.1, 1, w.shape) for w in model.get_weights()])
+    return model
+
+
+@pytest.mark.skipif(not __keras_profiling_enabled__, reason='Keras 3.0 or higher is required')
+@pytest.mark.parametrize(
+    'layer_name, expected',
+    [
+        ('bn_no_scale', ['s', 'b']),
+        ('bn_no_center', ['s', 'b']),
+        ('bn_no_scale_center', ['s', 'b']),
+        ('ln_no_scale', ['b']),
+        ('ln_no_center', ['s']),
+        ('simple_rnn', ['w', 'u', 'b']),
+        ('gru', ['w', 'u', 'b']),
+        ('separable_conv1d', ['dw', 'pw', 'b']),
+        ('separable_conv2d', ['dw', 'pw', 'b']),
+        (
+            'bidirectional',
+            [
+                f'{direction}_lstm/lstm_cell/{weight}'
+                for direction in ('forward', 'backward')
+                for weight in ('kernel', 'recurrent_kernel', 'bias')
+            ],
+        ),
+        ('nested', ['d1/kernel', 'd1/bias', 'd2/kernel', 'd2/bias']),
+    ],
+)
+def test_keras_v3_profiling_weight_names(layer_name, expected):
+    """Test that every weight of a layer is profiled under its own name."""
+    model = _weight_names_model(layer_name)
+
+    assert [d['weight'] for d in weights_keras(model, fmt='summary')] == [f'x/{name}' for name in expected]
+    wp, _, _, _ = numerical(model)
+    assert count_bars_in_figure(wp) == len(expected)
+
+
+@pytest.mark.skipif(not __keras_profiling_enabled__, reason='Keras 3.0 or higher is required')
+@pytest.mark.parametrize('scale', [True, False])
+@pytest.mark.parametrize('center', [True, False])
+def test_keras_v3_profiling_batch_norm_values(scale, center):
+    """Test that the profiled scale and bias are the ones BatchNormalization applies."""
+    model = keras.Sequential([keras.Input(shape=(8,)), keras.layers.BatchNormalization(scale=scale, center=center)])
+    model.set_weights([np.random.uniform(0.1, 1, w.shape) for w in model.get_weights()])
+    bias, scaled = model.predict(np.stack([np.zeros(8), np.ones(8)]))
+
+    data = weights_keras(model, fmt='longform')
+
+    np.testing.assert_allclose(data['x'], np.abs(np.concatenate([scaled - bias, bias])), rtol=1e-4)
+
+
+@pytest.mark.skipif(not __keras_profiling_enabled__, reason='Keras 3.0 or higher is required')
+@pytest.mark.parametrize(
+    'layer_name, expected',
+    [
+        ('simple_rnn', ['w', 'rw', 'b']),
+        (
+            'bidirectional',
+            [
+                f'{direction}_{weight}'
+                for direction in ('forward', 'backward')
+                for weight in ('weight', 'recurrent_weight', 'bias')
+            ],
+        ),
+    ],
+)
+def test_keras_v3_profiling_hls_weight_names(test_case_id, layer_name, expected):
+    """Test profiling the recurrent layers of a ModelGraph, whose unused recurrent bias is all zeros."""
+    import hls4ml
+
+    model = _weight_names_model(layer_name)
+    hls_model = hls4ml.converters.convert_from_keras_model(
+        model, output_dir=str(Path(__file__).parent / test_case_id), backend='Vitis'
+    )
+    expected = [f'x/{name}' for name in expected]
+
+    assert [d['weight'] for d in weights_hlsmodel(hls_model, fmt='summary')] == expected
+    assert set(expected) < set(types_hlsmodel(hls_model)['layer'])
+    wp, wph, _, _ = numerical(hls_model=hls_model)
+    assert wp is not None
+    assert wph is not None
+
+
+@pytest.mark.skipif(not __keras_profiling_enabled__, reason='Keras 3.0 or higher is required')
+@pytest.mark.parametrize('plot', ['boxplot', 'histogram'])
+def test_keras_v3_profiling_only_zero_weights(plot):
+    """Test that a model without any non-zero weight gives an empty plot."""
+    model = keras.Sequential([keras.Input(shape=(8,)), keras.layers.PReLU()])
+
+    wp, _, _, _ = numerical(model, plot=plot)
+
+    assert count_bars_in_figure(wp) == 0
 
 
 @pytest.mark.skipif(not __keras_profiling_enabled__, reason='Keras 3.0 or higher is required')
